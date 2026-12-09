@@ -3,6 +3,7 @@
 import argparse
 import logging
 import sys
+import time
 from datetime import datetime
 from importlib import import_module
 from itertools import islice
@@ -113,6 +114,7 @@ def run_epoch(
     total_loss = 0.0
     totals = torch.zeros(num_classes, dtype=torch.long, device=device)
     correct = torch.zeros_like(totals)
+    start_time = time.time()
 
     with torch.set_grad_enabled(training):
         for points, labels in islice(loader, max_batches):
@@ -141,6 +143,7 @@ def run_epoch(
         "loss": total_loss / samples,
         "accuracy": correct.sum().item() / samples,
         "class_accuracy": (correct[present] / totals[present]).mean().item(),
+        "epoch_time": "{:.2f}s".format(time.time() - start_time),
     }
 
 
