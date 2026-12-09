@@ -42,6 +42,7 @@ def parse_args() -> argparse.Namespace:
     common.add_argument("--batch-size", type=positive_int, default=16)
     common.add_argument("--workers", type=int, default=0, help="DataLoader 工作进程数")
     common.add_argument("--max-batches", type=positive_int, help="每个循环的批次数上限，用于快速试跑")
+    common.add_argument("--amp", action="store_true", help="使用自动混合精度（fp16）加速")
 
     modes = parser.add_subparsers(dest="mode", required=True)
     train_parser = modes.add_parser("train", parents=[common], help="训练并在每个 epoch 后验证")
@@ -94,13 +95,23 @@ def make_loader(
 def segmentation_loss(
     logits: Tensor, labels: Tensor, transform: Tensor | None, reg_weight: float
 ) -> Tensor:
-    # 交叉熵要求 (B, M, N) 的 logits 和 (B, N) 的整数标签。
-    loss = nn.functional.cross_entropy(logits.transpose(1, 2), labels)
-    if transform is not None:
-        identity = torch.eye(transform.size(-1), dtype=transform.dtype, device=transform.device)
-        difference = identity - transform @ transform.transpose(-1, -2)
-        loss = loss + reg_weight * difference.square().sum(dim=(-2, -1)).mean()
+    # 损失一律在 fp32 下计算：混合精度下正交正则项的平方和会溢出成 inf。
+    with torch.autocast(device_type=logits.device.type, enabled=False):
+        logits = logits.float()
+        loss = nn.functional.cross_entropy(logits.transpose(1, 2), labels)
+        if transform is not None:
+            transform = transform.float()
+            identity = torch.eye(transform.size(-1), dtype=transform.dtype, device=transform.device)
+            difference = identity - transform @ transform.transpose(-1, -2)
+            loss = loss + reg_weight * difference.square().sum(dim=(-2, -1)).mean()
     return loss
+
+
+def make_scaler(enabled: bool) -> torch.amp.GradScaler:
+    try:
+        return torch.amp.GradScaler("cuda", enabled=enabled)
+    except TypeError:  # 兼容旧版 PyTorch
+        return torch.cuda.amp.GradScaler(enabled=enabled)
 
 
 def mean_iou(confusions: Tensor, categories: list[str]) -> float:
@@ -128,6 +139,9 @@ def run_epoch(
     reg_weight: float,
     max_batches: int | None,
     optimizer: torch.optim.Optimizer | None = None,
+    *,
+    amp: bool = False,
+    scaler: torch.amp.GradScaler | None = None,
 ) -> dict[str, float]:
     training = optimizer is not None
     model.train(training)
@@ -139,7 +153,10 @@ def run_epoch(
     )
     start_time = time.time()
 
-    with torch.set_grad_enabled(training):
+    mixed_precision = amp and device.type == "cuda"
+    with torch.set_grad_enabled(training), torch.autocast(
+        device_type=device.type, dtype=torch.float16, enabled=mixed_precision
+    ):
         for points, labels, category in islice(loader, max_batches):
             points = points.to(device, non_blocking=True)
             labels = labels.to(device, non_blocking=True)
@@ -152,8 +169,13 @@ def run_epoch(
             loss = segmentation_loss(logits, labels, transform, reg_weight)
 
             if optimizer is not None:
-                loss.backward()
-                optimizer.step()
+                if scaler is not None and scaler.is_enabled():
+                    scaler.scale(loss).backward()
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    optimizer.step()
 
             predictions = logits.detach().argmax(dim=2)
             total_correct += predictions.eq(labels).sum().item()
@@ -207,6 +229,7 @@ def train(args: argparse.Namespace, device: torch.device) -> None:
     model = build_model(args.model, NUM_PARTS).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.learning_rate, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=20, gamma=0.7)
+    scaler = make_scaler(args.amp and device.type == "cuda")
 
     run_dir = args.run_dir or (
         EXPERIMENT_DIR / "runs" / args.model / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
@@ -217,8 +240,8 @@ def train(args: argparse.Namespace, device: torch.device) -> None:
     handler.setFormatter(logging.Formatter("%(message)s"))
     logging.getLogger().addHandler(handler)
     logging.info(
-        "model=%s device=%s train=%d val=%d points=%d",
-        args.model, device, len(train_data), len(val_data), args.num_points,
+        "model=%s device=%s train=%d val=%d points=%d amp=%s",
+        args.model, device, len(train_data), len(val_data), args.num_points, args.amp,
     )
     logging.info("data_root=%s", data_root)
     logging.info("run_dir=%s", run_dir.resolve())
@@ -226,10 +249,11 @@ def train(args: argparse.Namespace, device: torch.device) -> None:
     best_accuracy = -1.0
     for epoch in range(1, args.epochs + 1):
         train_metrics = run_epoch(
-            model, train_loader, device, categories, args.reg_weight, args.max_batches, optimizer
+            model, train_loader, device, categories, args.reg_weight, args.max_batches,
+            optimizer, amp=args.amp, scaler=scaler,
         )
         val_metrics = run_epoch(
-            model, val_loader, device, categories, args.reg_weight, args.max_batches
+            model, val_loader, device, categories, args.reg_weight, args.max_batches, amp=args.amp
         )
         log_metrics(f"epoch {epoch}/{args.epochs} train", train_metrics)
         log_metrics(f"epoch {epoch}/{args.epochs} val", val_metrics)
@@ -280,7 +304,7 @@ def evaluate(args: argparse.Namespace, device: torch.device) -> None:
     model.load_state_dict(checkpoint["model_state_dict"])
     loader = make_loader(dataset, args, device)
     metrics = run_epoch(
-        model, loader, device, categories, checkpoint["reg_weight"], args.max_batches
+        model, loader, device, categories, checkpoint["reg_weight"], args.max_batches, amp=args.amp
     )
     logging.info("checkpoint=%s epoch=%d device=%s", args.checkpoint.resolve(), checkpoint["epoch"], device)
     log_metrics(args.mode, metrics)
