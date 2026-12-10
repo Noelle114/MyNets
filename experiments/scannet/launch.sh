@@ -1,6 +1,5 @@
 #!/bin/bash
 # ScanNet v2 语义分割：训练后自动在验证集上评估。
-set -u
 cd "$(dirname "$0")/../.." || exit 1
 export PATH=/home/vipuser/miniconda3/bin:$PATH
 RUN="$1"
@@ -13,3 +12,4 @@ echo "TRAIN_RC=$?" >> "$RUN/console.log"
 python -u -B experiments/scannet/run.py validate --checkpoint "$RUN/checkpoints/best_model.pth" \
   --batch-size 16 --workers 8 --device cuda >> "$RUN/console.log" 2>&1
 echo VALIDATE_ALL_DONE >> "$RUN/console.log"
+
