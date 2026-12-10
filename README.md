@@ -1,4 +1,4 @@
-# MyPointNet
+# MyNets
 
 这是 PointNet 原论文图 2 的 PyTorch 接口骨架，包含共享编码器、点云分类和逐点分割。模型构造、前向传播和损失函数均以 `NotImplementedError` 占位，具体步骤写在各接口的 TODO 中。 [原论文图 2](https://arxiv.org/pdf/1612.00593#page=3)
 
